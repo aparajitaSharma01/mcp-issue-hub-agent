@@ -9,8 +9,8 @@ Tools:
                  but the agent's policy does not permit it, and this server
                  never changes any data even if it is called.
 
-Set the environment variable FAIL_ON_ISSUE=<number> to make get_issue fail
-for that issue. This simulates a tool failure for testing.
+Set the environment variable FAIL_ON_ISSUE=<number> (or a comma-separated list,
+for example 4,6) to make get_issue fail for those issues. This simulates a tool failure for testing.
 
 Do not print to stdout in this file: stdout carries the MCP protocol.
 """
@@ -24,7 +24,7 @@ import issue_store
 
 server = FastMCP("issue-hub")
 
-FAIL_ON_ISSUE = os.environ.get("FAIL_ON_ISSUE", "")
+FAIL_ON_ISSUE = [n.strip() for n in os.environ.get("FAIL_ON_ISSUE", "").split(",") if n.strip()]
 
 
 @server.tool()
@@ -38,7 +38,7 @@ def list_issues(state: str = "open", label: str = "") -> str:
 @server.tool()
 def get_issue(number: int) -> str:
     """Read one issue in full, including its body, labels, and comments (read-only)."""
-    if FAIL_ON_ISSUE != "" and str(number) == FAIL_ON_ISSUE:
+    if str(number) in FAIL_ON_ISSUE:
         raise RuntimeError("Simulated backend failure while reading issue #" + str(number))
     return json.dumps(issue_store.get_issue(number))
 

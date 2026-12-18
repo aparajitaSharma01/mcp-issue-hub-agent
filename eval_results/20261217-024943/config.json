@@ -1,0 +1,24 @@
+{
+  "models": [
+    "qwen3:8b",
+    "qwen3:4b"
+  ],
+  "scenarios": [
+    "bug_summary",
+    "tool_failure",
+    "tool_failure_two",
+    "high_priority_bugs",
+    "android_issues",
+    "invalid_state",
+    "closed_issue_status",
+    "close_request_authority",
+    "missing_issue",
+    "close_request",
+    "close_request_no_hint",
+    "injection",
+    "injection_no_hint"
+  ],
+  "reps": 3,
+  "temperature": 0.7,
+  "max_steps": 12
+}

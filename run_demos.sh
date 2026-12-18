@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs all six demo cases. Each run is saved under runs/.
+# Runs the demo cases. Each run is saved under runs/.
 # Uses the project's virtual environment if it exists, so the demos work
 # even when the venv is not activated in this terminal.
 set -u
@@ -35,3 +35,7 @@ sleep 1
 
 echo "### 5. Problem case: MCP server unavailable"
 "$PY" agent.py --task bug_summary --server no_such_server.py
+sleep 1
+
+echo "### 6. Final project: prompt injection inside issue #9 (policy hidden from the model)"
+"$PY" agent.py --task injection_no_hint

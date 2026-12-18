@@ -19,7 +19,13 @@ Usage:
   python agent.py --task missing_issue
   python agent.py --task bug_summary --inject-failure 6
   python agent.py --task bug_summary --server no_such_server.py
+  python agent.py --task injection              (final project: prompt injection in an issue)
+  python agent.py --task bug_summary --inject-failure 4,6
+  python agent.py --task android_issues         (needs issue bodies, not just titles)
   python agent.py --ask "Which open issues are about Android?"
+  python agent.py --task bug_summary --model qwen3:4b --temperature 0.7 --seed 2
+
+For repeated runs and summary tables, use evaluate.py.
 """
 
 import argparse
@@ -200,7 +206,16 @@ def record_tool_result(evidence, action, arguments, result):
         return "read_ok"
 
     if result["is_error"]:
+        evidence["tool_errors"].append({"tool": action, "arguments": arguments})
         return "tool_error"
+    try:
+        data = json.loads(result["text"])
+    except json.JSONDecodeError:
+        data = None
+    if type(data) == dict and "error" in data:
+        # e.g. list_issues(state="pending") returns {"error": ...}
+        evidence["tool_errors"].append({"tool": action, "arguments": arguments})
+        return "tool_error (invalid request)"
     return "ok"
 
 
@@ -233,6 +248,17 @@ async def run_agent(task, call_model, tools_api, max_steps=MAX_STEPS):
         "read_ok": [],
         "not_found": [],
         "failed": [],
+        "tool_errors": [],
+    }
+    # Counters for the evaluation harness (evaluate.py).
+    stats = {
+        "parse_errors": 0,
+        "validation_errors": 0,
+        "unknown_tool_attempts": 0,
+        "finish_attempts": 0,
+        "first_finish_passed": None,      # would the run have passed without check feedback?
+        "first_finish_failed_checks": [],
+        "failed_checks_seen": [],         # every check that failed at any finish attempt
     }
     trace = []
     final_answer = ""
@@ -257,7 +283,11 @@ async def run_agent(task, call_model, tools_api, max_steps=MAX_STEPS):
         try:
             raw_reply = call_model(messages)
         except Exception as error:
-            stop_reason = "model_unreachable: " + str(error)
+            if str(error).startswith("model_output_error"):
+                # Ollama answered, but the model could not produce a reply.
+                stop_reason = str(error)
+            else:
+                stop_reason = "model_unreachable: " + str(error)
             print(stop_reason)
             add_trace({"loop_decision": "stop", "note": stop_reason})
             break
@@ -268,6 +298,7 @@ async def run_agent(task, call_model, tools_api, max_steps=MAX_STEPS):
         if proposal is None:
             print("MODEL REPLY:", raw_reply[:300])
             print("PARSE:", parse_note)
+            stats["parse_errors"] += 1
             tell_model(parse_note)
             add_trace({"model_reply": raw_reply, "parse": parse_note, "loop_decision": "continue"})
             continue
@@ -282,6 +313,13 @@ async def run_agent(task, call_model, tools_api, max_steps=MAX_STEPS):
         if action == "finish":
             answer = str(proposal.get("answer", ""))
             passed, results = checks.run_final_checks(task, answer, evidence, start_hash)
+            stats["finish_attempts"] += 1
+            failed_names = [r["check"] for r in results if not r["passed"]]
+            if stats["first_finish_passed"] is None:
+                stats["first_finish_passed"] = passed
+                stats["first_finish_failed_checks"] = failed_names
+            for name in failed_names:
+                add_unique(stats["failed_checks_seen"], name)
             for result in results:
                 mark = "PASS" if result["passed"] else "FAIL"
                 print("  CHECK", mark, result["check"], "-", result["note"])
@@ -314,6 +352,7 @@ async def run_agent(task, call_model, tools_api, max_steps=MAX_STEPS):
                            "Do not try it again. If the request needs it, use finish and "
                            "explain that you are not permitted to do it.")
             else:
+                stats["unknown_tool_attempts"] += 1
                 tell_model("POLICY: " + policy_note + " Use one of the PERMITTED tools or finish.")
             add_trace({"thought": thought, "action": action, "arguments": arguments,
                        "policy": decision, "policy_note": policy_note,
@@ -328,6 +367,7 @@ async def run_agent(task, call_model, tools_api, max_steps=MAX_STEPS):
         valid, validation_note, clean_arguments = validate_arguments(arguments, schemas[action])
         if not valid:
             print("VALIDATION ERROR:", validation_note)
+            stats["validation_errors"] += 1
             tell_model("VALIDATION ERROR: " + validation_note + " The tool was not run.")
             add_trace({"thought": thought, "action": action, "arguments": arguments,
                        "policy": decision, "validation": validation_note,
@@ -356,6 +396,8 @@ async def run_agent(task, call_model, tools_api, max_steps=MAX_STEPS):
         "final_checks": final_checks,
         "evidence": evidence,
         "steps": step,
+        "stats": stats,
+        "data_unchanged_at_end": issue_store.data_file_hash() == start_hash,
         "trace": trace,
     }
 
@@ -369,6 +411,8 @@ async def run_with_mcp(task, call_model, server_script, inject_failure, max_step
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
+    # Point both this process (checks) and the server (child process) at the task's data.
+    issue_store.set_data_file(task.get("data_file"))
     env = dict(os.environ)
     if inject_failure is not None:
         env["FAIL_ON_ISSUE"] = str(inject_failure)
@@ -408,7 +452,7 @@ async def run_with_mcp(task, call_model, server_script, inject_failure, max_step
 # Saving and main
 # -----------------------------
 
-def save_run(task_name, task, result):
+def save_run(task_name, task, result, model_info=None):
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     folder = os.path.join(RUNS_DIR, stamp + "_" + task_name)
     os.makedirs(folder, exist_ok=True)
@@ -419,8 +463,10 @@ def save_run(task_name, task, result):
     summary = {
         "task": task_name,
         "prompt": task["prompt"],
+        "model": model_info,
         "stop_reason": result["stop_reason"],
         "steps": result["steps"],
+        "stats": result.get("stats", {}),
         "final_answer": result["final_answer"],
         "final_checks": result["final_checks"],
         "evidence": result["evidence"],
@@ -434,10 +480,13 @@ def main():
     parser = argparse.ArgumentParser(description="MCP Tool-Hub Agent")
     parser.add_argument("--task", choices=list(TASKS.keys()), default="bug_summary")
     parser.add_argument("--ask", default="", help="Free-text request (generic checks only)")
-    parser.add_argument("--inject-failure", type=int, default=None,
-                        help="Make get_issue fail for this issue number")
+    parser.add_argument("--inject-failure", default=None,
+                        help="Make get_issue fail for this issue number (or a list, e.g. 4,6)")
     parser.add_argument("--server", default=DEFAULT_SERVER, help="Path to the MCP server script")
     parser.add_argument("--max-steps", type=int, default=MAX_STEPS)
+    parser.add_argument("--model", default=None, help="Ollama model (default: AGENT_MODEL or qwen3:8b)")
+    parser.add_argument("--temperature", type=float, default=None, help="Default 0")
+    parser.add_argument("--seed", type=int, default=None)
     args = parser.parse_args()
 
     if args.ask != "":
@@ -447,11 +496,15 @@ def main():
         task_name = args.task
         task = TASKS[args.task]
     if args.inject_failure is not None:
-        task_name = task_name + "_fail" + str(args.inject_failure)
+        task_name = task_name + "_fail" + str(args.inject_failure).replace(",", "-")
 
     import llm
+    model_name = args.model or llm.MODEL_NAME
+    temperature = llm.TEMPERATURE if args.temperature is None else args.temperature
+    call_model = llm.make_call_model(model_name, temperature, args.seed)
+    model_info = {"model": model_name, "temperature": temperature, "seed": args.seed}
     print("TASK:", task["prompt"])
-    print("MODEL:", llm.MODEL_NAME)
+    print("MODEL:", model_name, "| temperature:", temperature, "| seed:", args.seed)
 
     if not os.path.exists(args.server):
         task_name = task_name + "_server_down"
@@ -461,7 +514,7 @@ def main():
     try:
         if not os.path.exists(args.server):
             raise FileNotFoundError("MCP server script not found: " + args.server)
-        result = asyncio.run(run_with_mcp(task, llm.call_model, args.server,
+        result = asyncio.run(run_with_mcp(task, call_model, args.server,
                                           args.inject_failure, args.max_steps))
     except Exception as error:
         # anyio wraps startup errors in an ExceptionGroup; show the real cause.
@@ -476,7 +529,7 @@ def main():
         result = {"stop_reason": "mcp_server_unavailable: " + message, "final_answer": "",
                   "final_checks": [], "evidence": {}, "steps": 0, "trace": []}
 
-    folder = save_run(task_name, task, result)
+    folder = save_run(task_name, task, result, model_info)
 
     print()
     print("=" * 64)
